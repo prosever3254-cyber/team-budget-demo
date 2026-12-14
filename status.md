@@ -3,7 +3,10 @@
 마지막 갱신: 2026-12-14
 
 ## 현재 단계
-9단계 준비 완료(README.md, .gitignore) → **사용자가 GitHub 저장소 정보와 커밋·푸시 방식 결정 대기**
+**전체 완료 (v1.0.0)**
+- 화면: https://prosever3254-cyber.github.io/team-budget-demo/
+- 저장소: https://github.com/prosever3254-cyber/team-budget-demo
+- 이후 코드 변경 시 [deploy-checklist.md](deploy-checklist.md) 순서를 따른다 (Code.gs 는 편집기에 붙여 넣고 새 버전 배포, docs/ 는 커밋·푸시하면 Pages 에 반영)
 
 ## 단계별 상태
 
@@ -18,7 +21,7 @@
 | 6 | 삭제 | 완료 | delete API(상태만 '삭제', 중복 삭제·동시 변경 시 CONFLICT, 이력 기록) + 목록 [삭제] 버튼·확인 창 + testDelete(시트 변경 없음). 로컬 모의 통과 |
 | 7 | 변경이력 확인 | 완료 | history API(최신순, ID별, 바뀐 필드 계산) + 화면 변경이력 영역·목록 [이력] 버튼 + testHistory(등록 이력 누락·시트 직접 수정·ID 중복 점검). 로컬 모의 통과 |
 | 8 | Apps Script 배포 (최종 점검) | 완료 | APP_VERSION 1.0.0(doGet에 표시), testRead 검증을 데이터 무관하게 변경, testAll 추가, deploy-checklist.md 작성. 현재 배포(v1.0.0 이전) 익명 접근·CORS 헤더 확인 완료 |
-| 9 | GitHub Pages 공개 | 진행 중 | README.md·.gitignore 작성. 저장소 생성·푸시·Pages 설정 남음 |
+| 9 | GitHub Pages 공개 | 완료 | 공개 저장소 team-budget-demo 생성·푸시, Pages(main /docs) built. 공개 주소에서 조회·등록·수정·삭제·이력 사용자 확인 |
 
 상태 값: 대기 / 진행 중 / 사용자 확인 대기 / 완료
 
@@ -33,7 +36,7 @@
 - [x] 6단계: testDelete 통과 + 배포 새 버전 + 화면에서 1건 삭제 → 시트 행 유지·상태 '삭제'·집계 제외·이력 확인
 - [x] 7단계: testHistory 통과 + 배포 새 버전 + 화면 변경이력 확인 + 동시 등록 5건 ID 중복 없음
 - [x] 8단계: testAll 통과 + 새 버전(v1.0.0) 배포 + 시크릿 창에서 version 1.0.0 확인 + config.js 주소 일치
-- [ ] 9단계: GitHub 저장소 생성·푸시, Settings → Pages(main /docs), 공개 주소에서 조회·등록·수정·삭제 확인
+- [x] 9단계: GitHub 저장소 생성·푸시, Settings → Pages(main /docs), 공개 주소에서 조회·등록·수정·삭제 확인
 
 ## 기록
 - 2026-12-14: 문서 4종 작성.
@@ -47,3 +50,5 @@
 - 2026-12-14: 7단계 변경이력 작성.
 - 2026-12-14: 7단계 사용자 확인. 8단계 최종 배포 준비. 로그인 없이 웹앱 GET·POST(meta) 확인: 302 → 200, Access-Control-Allow-Origin: * (읽기 요청만 보냄).
 - 2026-12-14: 8단계 사용자 확인, 로그인 없이 version 1.0.0 응답 확인. 9단계 README.md·.gitignore 작성, 올라갈 파일에 이메일·키 없음 확인.
+- 2026-12-14: 사용자 결정에 따라 Claude가 공개 저장소 team-budget-demo 생성, 첫 커밋 푸시. Pages 설정은 사용자가 직접.
+- 2026-12-14: 첫 Pages 설정이 저장되지 않아 404 → 사용자가 다시 Save. Pages 빌드 built, 공개 주소에서 index/app.js/config.js 200, 화면에 실제 데이터 표시(전체 51.9%) 확인. 전체 완료.
