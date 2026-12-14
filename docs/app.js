@@ -4,6 +4,7 @@
  * 5단계: 수정 (목록 → 폼 채우기 → 저장, 동시 수정 충돌 안내)
  * 6단계: 삭제 (확인 후 상태만 '삭제'로, 삭제된 항목 보기)
  * 7단계: 변경이력 (최근 50건 / ID별, 바뀐 값 표시)
+ * 11단계(v1.1): 로그인 (공용 비밀번호 → 서버가 준 토큰을 sessionStorage 에 보관, 모든 요청에 첨부)
  */
 (function () {
   'use strict';
@@ -23,14 +24,24 @@
     btnSave: $('btnSave'), btnClear: $('btnClear'),
     entryCard: $('entryCard'), entryTitle: $('entryTitle'),
     historyCard: $('historyCard'), historyForm: $('historyForm'), hId: $('hId'),
-    btnHistAll: $('btnHistAll'), historyBody: $('historyBody'), historyInfo: $('historyInfo')
+    btnHistAll: $('btnHistAll'), historyBody: $('historyBody'), historyInfo: $('historyInfo'),
+    loginView: $('loginView'), loginForm: $('loginForm'), loginPw: $('loginPw'), btnLogin: $('btnLogin'),
+    loginMsg: $('loginMsg'), appMain: $('appMain'), btnLogout: $('btnLogout')
   };
+
+  // 토큰 없이 부르는 action (나머지는 모두 토큰 첨부)
+  var PUBLIC_ACTIONS = { login: true, logout: true };
+  // 로그인 토큰 보관 위치: 탭을 닫으면 지워지는 sessionStorage. 비밀번호는 어디에도 보관하지 않는다.
+  var TOKEN_KEY = 'teamBudget.token';
+  // 이 코드가 오면 로그인 화면으로 돌아간다
+  var AUTH_ERRORS = { UNAUTHORIZED: true, NOT_CONFIGURED: true };
 
   var LIMIT = { MEMO: 200, AUTHOR: 30 };
 
   // editing: 수정 중인 지출 (null 이면 등록 모드), rows: 마지막으로 받은 목록
   // historyId: 변경이력을 볼 지출 ID ('' 이면 전체 최근 50건)
-  var state = { meta: null, reqSeq: 0, editing: null, rows: [], historyId: '', histSeq: 0 };
+  // authLost: 로그인이 풀려 로그인 화면으로 돌아간 상태 (여러 요청이 동시에 실패해도 한 번만 처리)
+  var state = { meta: null, reqSeq: 0, editing: null, rows: [], historyId: '', histSeq: 0, authLost: false };
 
   // ───────── API ─────────
 
@@ -40,6 +51,7 @@
    */
   function api(action, params) {
     var body = Object.assign({ action: action }, params || {});
+    if (!PUBLIC_ACTIONS[action]) body.token = getToken();
     return fetch(API_URL, {
       method: 'POST',
       headers: { 'Content-Type': 'text/plain;charset=utf-8' },
@@ -55,7 +67,11 @@
         try { json = JSON.parse(text); } catch (e) {
           throw makeError('BAD_RESPONSE', '응답이 JSON이 아닙니다. 웹앱 배포 설정(액세스: 모든 사용자)을 확인하세요.');
         }
-        if (!json.ok) throw makeError(json.error && json.error.code, json.error && json.error.message);
+        if (!json.ok) {
+          var e = makeError(json.error && json.error.code, json.error && json.error.message);
+          if (AUTH_ERRORS[e.code] && !PUBLIC_ACTIONS[action]) onAuthLost(e);
+          throw e;
+        }
         return { data: json.data, warnings: json.warnings || [] };
       }, function (err) {
         if (err && err.code) throw err;
@@ -198,7 +214,7 @@
         loadHistory(state.historyId);
       })
       .catch(function (err) {
-        if (seq !== state.reqSeq) return;
+        if (seq !== state.reqSeq || AUTH_ERRORS[err.code]) return;
         showBanner('error', err.message + ' [' + err.code + ']');
       })
       .then(function () {
@@ -480,11 +496,128 @@
     });
   }
 
+  // ───────── 로그인 (11단계) ─────────
+
+  function getToken() {
+    try { return sessionStorage.getItem(TOKEN_KEY) || ''; } catch (e) { return ''; }
+  }
+  function setToken(t) {
+    try { sessionStorage.setItem(TOKEN_KEY, t); } catch (e) { /* 저장할 수 없는 환경: 새로고침하면 다시 로그인 */ }
+  }
+  function clearToken() {
+    try { sessionStorage.removeItem(TOKEN_KEY); } catch (e) { /* 무시 */ }
+  }
+
+  function showLogin(msg, type) {
+    el.appMain.hidden = true;
+    el.btnLogout.hidden = true;
+    el.loginView.hidden = false;
+    el.loginMsg.className = 'login-msg' + (type ? ' ' + type : '');
+    el.loginMsg.textContent = msg || '';
+    el.loginPw.value = '';
+    el.loginPw.focus();
+  }
+
+  function showApp() {
+    el.loginView.hidden = true;
+    el.appMain.hidden = false;
+    el.btnLogout.hidden = false;
+  }
+
+  /** 화면에 남은 데이터를 모두 지운다 (로그아웃·만료 시) */
+  function resetAppData() {
+    state.reqSeq++; state.histSeq++;          // 진행 중인 응답은 버린다
+    state.meta = null; state.rows = [];
+    if (state.editing) endEdit();
+    clearEntry(true);
+    hideBanner();
+    setLoading(false);
+    fillSelect(el.dept, []); fillSelect(el.item, []);
+    fillSelect(el.eDept, [], '선택'); fillSelect(el.eItem, [], '선택');
+    el.summaryBody.innerHTML = '<tr><td colspan="6" class="empty">-</td></tr>';
+    el.summaryPeriod.textContent = '';
+    el.listBody.innerHTML = '<tr><td colspan="10" class="empty">-</td></tr>';
+    el.listCount.textContent = '';
+    el.historyBody.innerHTML = '<tr><td colspan="4" class="empty">-</td></tr>';
+    el.historyInfo.textContent = '';
+    el.hId.value = '';
+    state.historyId = '';
+  }
+
+  /** 서버가 '로그인 필요'라고 하면 한 번만 로그인 화면으로 돌린다 */
+  function onAuthLost(err) {
+    if (state.authLost) return;
+    state.authLost = true;
+    clearToken();
+    resetAppData();
+    if (err.code === 'NOT_CONFIGURED') showLogin(err.message, 'error');
+    else showLogin('로그인이 만료되었습니다. 다시 로그인하세요.', 'info');
+  }
+
+  function onLogin(ev) {
+    ev.preventDefault();
+    if (el.btnLogin.disabled) return;
+    var pw = el.loginPw.value;
+    if (!pw) { showLogin('비밀번호를 입력하세요.', 'error'); return; }
+
+    el.btnLogin.disabled = true;
+    el.btnLogin.textContent = '확인 중…';
+    el.loginMsg.className = 'login-msg';
+    el.loginMsg.textContent = '';
+    api('login', { password: pw })
+      .then(function (res) {
+        setToken(res.data.token);
+        el.loginPw.value = '';
+        startApp();
+      })
+      .catch(function (err) {
+        el.loginPw.value = '';
+        el.loginPw.focus();
+        el.loginMsg.className = 'login-msg error';
+        el.loginMsg.textContent = err.message + (err.code === 'LOGIN_FAILED' || err.code === 'LOCKED' ? '' : ' [' + err.code + ']');
+      })
+      .then(function () {
+        el.btnLogin.disabled = false;
+        el.btnLogin.textContent = '로그인';
+      });
+  }
+
+  function onLogout() {
+    var t = getToken();
+    clearToken();
+    state.authLost = true;
+    resetAppData();
+    showLogin('로그아웃했습니다.', 'info');
+    if (t) api('logout', { token: t }).catch(function () { /* 서버 정리에 실패해도 화면은 이미 로그아웃 */ });
+  }
+
+  /** 로그인된 상태로 화면을 열고 데이터를 불러온다 */
+  function startApp() {
+    state.authLost = false;
+    showApp();
+    setLoading(true);
+    return api('meta')
+      .then(function (res) {
+        state.meta = res.data;
+        fillSelect(el.dept, res.data.depts);
+        fillSelect(el.item, res.data.items);
+        fillSelect(el.eDept, res.data.depts, '선택');
+        fillSelect(el.eItem, res.data.items, '선택');
+        return refresh();
+      })
+      .catch(function (err) {
+        setLoading(false);
+        if (AUTH_ERRORS[err.code]) return;   // 이미 로그인 화면으로 돌아감
+        showBanner('error', '초기 데이터를 불러오지 못했습니다: ' + err.message + ' [' + err.code + ']');
+      });
+  }
+
   function init() {
     defaultPeriod();
     el.eDate.value = today();
 
     if (!API_URL) {
+      el.appMain.hidden = false;
       showBanner('info', 'docs/config.js 의 API_URL 에 Apps Script 웹앱 주소를 넣어 주세요.');
       el.btnSearch.disabled = true;
       el.btnSave.disabled = true;
@@ -524,20 +657,12 @@
       refresh();
     });
 
-    setLoading(true);
-    api('meta')
-      .then(function (res) {
-        state.meta = res.data;
-        fillSelect(el.dept, res.data.depts);
-        fillSelect(el.item, res.data.items);
-        fillSelect(el.eDept, res.data.depts, '선택');
-        fillSelect(el.eItem, res.data.items, '선택');
-        return refresh();
-      })
-      .catch(function (err) {
-        setLoading(false);
-        showBanner('error', '초기 데이터를 불러오지 못했습니다: ' + err.message + ' [' + err.code + ']');
-      });
+    el.loginForm.addEventListener('submit', onLogin);
+    el.btnLogout.addEventListener('click', onLogout);
+
+    // 이 탭에 토큰이 남아 있으면 바로 시작 (만료됐으면 서버가 UNAUTHORIZED → 로그인 화면)
+    if (getToken()) startApp();
+    else showLogin('', '');
   }
 
   init();

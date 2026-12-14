@@ -10,6 +10,7 @@
  * 6단계: 삭제 API (delete: 상태만 '삭제'로), testDelete()
  * 7단계: 변경이력 API (history), testHistory() - 이력 누락 점검
  * 8단계: 버전 표시(doGet), testAll() - 배포 전 전체 점검
+ * 10단계(v1.1): 공유 비밀번호 로그인 - 메뉴로 비밀번호 설정, login/logout, 모든 action 토큰 확인, testAuth()
  *
  * test* 함수는 편집기에서만 실행된다. 웹앱(doPost)은 ROUTES 에 있는 action 만 받는다.
  */
@@ -17,7 +18,7 @@
 // ───────────────────────── 상수 ─────────────────────────
 
 /** 배포할 때마다 올린다. 웹앱 주소를 열면 보이는 값으로 '지금 배포된 코드'를 확인한다. */
-var APP_VERSION = '1.0.0';
+var APP_VERSION = '1.1.0';
 
 var TZ = 'Asia/Seoul';
 
@@ -214,6 +215,7 @@ function doPost(e) {
     }
     var handler = ROUTES[req.action];
     if (!handler) throw appError_('UNKNOWN_ACTION', '알 수 없는 action: ' + req.action);
+    if (!PUBLIC_ACTIONS[req.action]) requireSession_(req.token);   // login/logout 외에는 모두 로그인 필요
 
     var ctx = { warnings: [] };
     var data = handler(req, ctx);
@@ -236,7 +238,7 @@ function doPost(e) {
  * (편집기에 저장만 하고 새 버전으로 배포하지 않으면 예전 목록이 보인다).
  */
 function doGet() {
-  return json_({ ok: true, service: 'team-budget', version: APP_VERSION, time: now_(), actions: Object.keys(ROUTES) });
+  return json_({ ok: true, service: 'team-budget', version: APP_VERSION, time: now_(), loginRequired: true, actions: Object.keys(ROUTES) });
 }
 
 /** action 이름 → 처리 함수. 여기에 없는 action 은 UNKNOWN_ACTION */
@@ -247,8 +249,13 @@ var ROUTES = {
   create: apiCreate_,
   update: apiUpdate_,
   'delete': apiDelete_,
-  history: apiHistory_
+  history: apiHistory_,
+  login: apiLogin_,
+  logout: apiLogout_
 };
+
+/** 토큰 없이 부를 수 있는 action */
+var PUBLIC_ACTIONS = { login: true, logout: true };
 
 function json_(obj) {
   return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(ContentService.MimeType.JSON);
@@ -435,6 +442,14 @@ function summaryRow_(dept, item, budget, spent) {
 
 /** 가짜 POST 요청으로 doPost 를 호출해 JSON 응답 문자열을 돌려준다 */
 function callApi_(req) {
+  if (req && typeof req === 'object' && !('token' in req) && !PUBLIC_ACTIONS[req.action]) {
+    req = Object.assign({ token: testToken_() }, req);
+  }
+  return callApiRaw_(req);
+}
+
+/** 토큰을 붙이지 않고 그대로 보낸다 (인증 테스트용) */
+function callApiRaw_(req) {
   var body = typeof req === 'string' ? req : JSON.stringify(req);
   return doPost({ postData: { contents: body, type: 'text/plain' } }).getContent();
 }
@@ -981,8 +996,12 @@ function testHistory() {
  */
 function testAll() {
   Logger.log('══════ 팀 예산관리 v%s 전체 점검 ══════', APP_VERSION);
-  var names = ['testRead', 'testWrite', 'testUpdate', 'testDelete', 'testHistory'];
-  var fns = { testRead: testRead, testWrite: testWrite, testUpdate: testUpdate, testDelete: testDelete, testHistory: testHistory };
+  if (!authConfigured_()) {
+    Logger.log('══════ 전체 점검: 중단 - 로그인 비밀번호가 아직 없습니다. 스프레드시트 메뉴 [예산관리] → [로그인 비밀번호 설정] 먼저 ══════');
+    return;
+  }
+  var names = ['testAuth', 'testRead', 'testWrite', 'testUpdate', 'testDelete', 'testHistory'];
+  var fns = { testAuth: testAuth, testRead: testRead, testWrite: testWrite, testUpdate: testUpdate, testDelete: testDelete, testHistory: testHistory };
   var failed = [];
   names.forEach(function (n) {
     Logger.log('────── %s ──────', n);
@@ -994,7 +1013,220 @@ function testAll() {
       Logger.log('  ⚠ 예외: %s', e.message);
     }
   });
+  revokeTestToken_();
   Logger.log('══════ 전체 점검: %s ══════', failed.length
     ? '확인 필요 - ' + failed.join(', ') + ' (위 로그에서 "확인 필요"/⚠ 줄을 보세요)'
     : '통과 (' + names.length + '개 테스트)');
+}
+
+// ───────────────────────── 10단계(v1.1): 공유 비밀번호 로그인 ─────────────────────────
+//
+// - 비밀번호 원문은 어디에도 저장하지 않는다. 스크립트 속성에 솔트와 SHA-256 해시만 둔다.
+// - 로그인하면 무작위 토큰을 발급하고 서버 캐시에 6시간 보관한다 (CacheService 최대치. 서버 사정으로 더 일찍 지워질 수 있음).
+// - 비밀번호를 바꾸면 세대(AUTH_GEN)가 바뀌어 기존 토큰이 모두 무효가 된다.
+// - Apps Script 는 요청자의 IP 를 모르므로 로그인 실패 잠금은 전체 공통이다 (prd.md 9.3).
+
+var AUTH = {
+  PROP_SALT: 'AUTH_SALT',
+  PROP_HASH: 'AUTH_HASH',
+  PROP_GEN: 'AUTH_GEN',
+  SESSION_TTL: 21600,      // 6시간 (초)
+  MIN_LENGTH: 8,
+  FAIL_LIMIT: 5,           // 10분 안에 5회 실패하면
+  FAIL_WINDOW: 600,        //   (초)
+  LOCK_SECONDS: 600,       // 10분간 잠금
+  FAIL_DELAY_MS: 1000      // 실패 시 지연
+};
+
+var testToken = null;      // 편집기 테스트 실행 중에만 쓰는 토큰
+
+/** 스프레드시트를 열면 [예산관리] 메뉴를 만든다 */
+function onOpen() {
+  SpreadsheetApp.getUi()
+    .createMenu('예산관리')
+    .addItem('로그인 비밀번호 설정', 'showPasswordDialog')
+    .addItem('로그인 상태 보기', 'showAuthStatus')
+    .addToUi();
+}
+
+/** 비밀번호 입력 창 (입력값이 화면에 보이지 않도록 HTML 창 사용) */
+function showPasswordDialog() {
+  var html = HtmlService.createHtmlOutput(
+    '<style>body{font-family:sans-serif;font-size:14px}input{width:100%;padding:6px;margin:4px 0 10px;box-sizing:border-box}' +
+    'button{padding:6px 14px}#msg{margin-top:10px;white-space:pre-line}</style>' +
+    '<div>팀이 함께 쓸 로그인 비밀번호 (' + AUTH.MIN_LENGTH + '자 이상)</div>' +
+    '<input type="password" id="p1" autocomplete="new-password">' +
+    '<div>한 번 더 입력</div>' +
+    '<input type="password" id="p2" autocomplete="new-password">' +
+    '<button id="b" onclick="save()">저장</button>' +
+    '<div id="msg"></div>' +
+    '<script>' +
+    'function save(){var a=document.getElementById("p1").value,b=document.getElementById("p2").value,m=document.getElementById("msg");' +
+    'if(a!==b){m.textContent="두 입력이 다릅니다.";return;}' +
+    'document.getElementById("b").disabled=true;m.textContent="저장 중…";' +
+    'google.script.run.withSuccessHandler(function(r){m.textContent=r;setTimeout(function(){google.script.host.close()},2500);})' +
+    '.withFailureHandler(function(e){m.textContent=e.message;document.getElementById("b").disabled=false;}).saveLoginPassword(a);}' +
+    '</script>'
+  ).setWidth(360).setHeight(260);
+  SpreadsheetApp.getUi().showModalDialog(html, '로그인 비밀번호 설정');
+}
+
+/**
+ * 비밀번호 저장 (위 창에서만 호출). 솔트+해시만 저장하고, 세대를 바꿔 기존 로그인을 모두 끊는다.
+ * 웹앱(doPost)으로는 부를 수 없다 (ROUTES 에 없음).
+ */
+function saveLoginPassword(password) {
+  password = String(password || '');
+  if (password.length < AUTH.MIN_LENGTH) throw new Error('비밀번호는 ' + AUTH.MIN_LENGTH + '자 이상이어야 합니다.');
+  var props = PropertiesService.getScriptProperties();
+  var salt = Utilities.getUuid();
+  props.setProperties({
+    AUTH_SALT: salt,
+    AUTH_HASH: hashPassword_(salt, password),
+    AUTH_GEN: Utilities.getUuid()
+  });
+  CacheService.getScriptCache().removeAll(['auth:fails', 'auth:lockUntil']);
+  return '저장했습니다. 기존 로그인은 모두 끊겼습니다.\n이 비밀번호를 팀에 안전하게 전달하세요.';
+}
+
+/** 메뉴: 비밀번호 설정 여부·잠금 상태 (비밀번호·해시는 보여 주지 않음) */
+function showAuthStatus() {
+  var cache = CacheService.getScriptCache();
+  var lockUntil = Number(cache.get('auth:lockUntil') || 0);
+  var msg = '비밀번호: ' + (authConfigured_() ? '설정됨' : '없음 (아무도 로그인할 수 없음)') +
+    '\n최근 실패: ' + (cache.get('auth:fails') || 0) + '회' +
+    '\n잠금: ' + (lockUntil > Date.now() ? Math.ceil((lockUntil - Date.now()) / 60000) + '분 남음' : '없음');
+  SpreadsheetApp.getUi().alert('로그인 상태', msg, SpreadsheetApp.getUi().ButtonSet.OK);
+}
+
+function authConfigured_() {
+  var p = PropertiesService.getScriptProperties();
+  return !!(p.getProperty(AUTH.PROP_HASH) && p.getProperty(AUTH.PROP_SALT) && p.getProperty(AUTH.PROP_GEN));
+}
+
+function hashPassword_(salt, password) {
+  var bytes = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, salt + ':' + password, Utilities.Charset.UTF_8);
+  return bytes.map(function (b) { return ('0' + (b & 0xff).toString(16)).slice(-2); }).join('');
+}
+
+/** 길이가 같으면 끝까지 비교 (응답 시간으로 정답을 추측하기 어렵게) */
+function safeEqual_(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length) return false;
+  var diff = 0;
+  for (var i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+/** 세션 발급 → 토큰 */
+function issueSession_() {
+  var gen = PropertiesService.getScriptProperties().getProperty(AUTH.PROP_GEN);
+  if (!gen) throw appError_('NOT_CONFIGURED', '로그인 비밀번호가 아직 설정되지 않았습니다. 관리자에게 문의하세요.');
+  var token = (Utilities.getUuid() + Utilities.getUuid()).replace(/-/g, '');
+  CacheService.getScriptCache().put('sess:' + token, gen, AUTH.SESSION_TTL);
+  return token;
+}
+
+/** 유효한 토큰인지 확인. 아니면 NOT_CONFIGURED 또는 UNAUTHORIZED */
+function requireSession_(token) {
+  var gen = PropertiesService.getScriptProperties().getProperty(AUTH.PROP_GEN);
+  if (!gen) throw appError_('NOT_CONFIGURED', '로그인 비밀번호가 아직 설정되지 않았습니다. 관리자에게 문의하세요.');
+  var t = typeof token === 'string' ? token : '';
+  if (!/^[0-9a-f]{64}$/.test(t) || CacheService.getScriptCache().get('sess:' + t) !== gen) {
+    throw appError_('UNAUTHORIZED', '로그인이 필요합니다. (로그인하지 않았거나 시간이 지나 만료되었습니다)');
+  }
+}
+
+/** login: { password } → { token, expiresIn } */
+function apiLogin_(req) {
+  if (!authConfigured_()) throw appError_('NOT_CONFIGURED', '로그인 비밀번호가 아직 설정되지 않았습니다. 관리자에게 문의하세요.');
+  var cache = CacheService.getScriptCache();
+  var lockUntil = Number(cache.get('auth:lockUntil') || 0);
+  if (lockUntil > Date.now()) {
+    throw appError_('LOCKED', '로그인 실패가 많아 잠시 잠겼습니다. 약 ' + Math.ceil((lockUntil - Date.now()) / 60000) + '분 뒤 다시 시도하세요.');
+  }
+  var password = typeof req.password === 'string' ? req.password : '';
+  if (!password) throw appError_('VALIDATION', '비밀번호를 입력하세요.');
+
+  var props = PropertiesService.getScriptProperties();
+  var ok = safeEqual_(hashPassword_(props.getProperty(AUTH.PROP_SALT), password), props.getProperty(AUTH.PROP_HASH));
+  if (!ok) {
+    var fails = Number(cache.get('auth:fails') || 0) + 1;
+    if (fails >= AUTH.FAIL_LIMIT) {
+      cache.put('auth:lockUntil', String(Date.now() + AUTH.LOCK_SECONDS * 1000), AUTH.LOCK_SECONDS);
+      cache.remove('auth:fails');
+    } else {
+      cache.put('auth:fails', String(fails), AUTH.FAIL_WINDOW);
+    }
+    Utilities.sleep(AUTH.FAIL_DELAY_MS);
+    throw appError_('LOGIN_FAILED', '비밀번호가 틀렸습니다.' +
+      (fails >= AUTH.FAIL_LIMIT ? ' 실패가 많아 ' + (AUTH.LOCK_SECONDS / 60) + '분간 잠깁니다.' : ''));
+  }
+  cache.remove('auth:fails');
+  return { token: issueSession_(), expiresIn: AUTH.SESSION_TTL };
+}
+
+/** logout: { token } → 서버에서 토큰 삭제 (없는 토큰이어도 성공 처리) */
+function apiLogout_(req) {
+  if (typeof req.token === 'string' && /^[0-9a-f]{64}$/.test(req.token)) {
+    CacheService.getScriptCache().remove('sess:' + req.token);
+  }
+  return { loggedOut: true };
+}
+
+// ───────────────────────── 10단계: 편집기 테스트 ─────────────────────────
+
+/** 편집기 테스트용 토큰 (한 번 실행하는 동안 재사용) */
+function testToken_() {
+  if (!testToken) testToken = issueSession_();
+  return testToken;
+}
+
+function revokeTestToken_() {
+  if (testToken) apiLogout_({ token: testToken });
+  testToken = null;
+}
+
+/**
+ * 인증 점검. 시트는 바꾸지 않는다.
+ * '틀린 비밀번호' 1회가 실패 횟수에 잡히지만, 테스트 전에 실패 기록이 없었으면 끝나고 지운다.
+ * (맞는 비밀번호 로그인은 화면에서 확인한다. 테스트는 비밀번호를 모른다.)
+ */
+function testAuth() {
+  if (!authConfigured_()) {
+    Logger.log('■ 로그인 비밀번호가 없습니다. 스프레드시트 메뉴 [예산관리] → [로그인 비밀번호 설정] 먼저 → 확인 필요');
+    return false;
+  }
+  var cache = CacheService.getScriptCache();
+  var hadFails = cache.get('auth:fails') !== null;
+  var props = PropertiesService.getScriptProperties();
+  var fake = new Array(65).join('a');
+
+  var tmp = issueSession_();
+  var cases = [
+    ['토큰 없이 조회', { action: 'meta' }, 'UNAUTHORIZED'],
+    ['가짜 토큰', { action: 'list', token: fake }, 'UNAUTHORIZED'],
+    ['형식이 다른 토큰', { action: 'summary', token: '123' }, 'UNAUTHORIZED'],
+    ['토큰 없이 등록', { action: 'create', date: '2026-12-01', dept: '개발팀', item: '교육비', amount: 1, memo: 'x', author: 'x' }, 'UNAUTHORIZED'],
+    ['토큰 없이 이력', { action: 'history' }, 'UNAUTHORIZED'],
+    ['빈 비밀번호', { action: 'login', password: '' }, 'VALIDATION'],
+    ['틀린 비밀번호', { action: 'login', password: 'wrong-' + Utilities.getUuid() }, 'LOGIN_FAILED'],
+    ['발급 토큰으로 조회', { action: 'meta', token: tmp }, 'OK'],
+    ['로그아웃', { action: 'logout', token: tmp }, 'OK'],
+    ['로그아웃한 토큰으로 조회', { action: 'meta', token: tmp }, 'UNAUTHORIZED']
+  ];
+  var pass = 0;
+  cases.forEach(function (c) {
+    var obj = JSON.parse(callApiRaw_(c[1]));
+    var got = obj.ok ? 'OK' : obj.error.code;
+    var good = got === c[2];
+    if (good) pass++;
+    Logger.log('■ %s → %s (%s)', c[0], good ? '정상' : '⚠ 확인 필요', got + (obj.ok ? '' : ': ' + obj.error.message));
+  });
+  if (!hadFails) cache.remove('auth:fails');
+
+  var hash = props.getProperty(AUTH.PROP_HASH) || '';
+  var stored = /^[0-9a-f]{64}$/.test(hash);
+  Logger.log('■ 저장 형태: 해시 %s (원문은 저장하지 않음) %s', stored ? '64자리' : '이상함', stored ? '' : '⚠ 확인 필요');
+  Logger.log('■ 결과: %s / %s %s', pass, cases.length, (pass === cases.length && stored) ? '→ 통과' : '→ 확인 필요');
+  return pass === cases.length && stored;
 }
