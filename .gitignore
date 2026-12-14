@@ -1,0 +1,19 @@
+# 운영체제·편집기
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+
+# Claude Code 개인 설정
+.claude/settings.local.json
+
+# 비밀값이 들어갈 수 있는 파일은 올리지 않는다 (이 프로젝트는 쓰지 않음)
+.env
+.env.*
+*.pem
+*.key
+.clasprc.json
+
+# 로컬 테스트 산출물
+node_modules/
+*.log
